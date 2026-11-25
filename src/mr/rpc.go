@@ -21,3 +21,27 @@ type ExampleReply struct {
 
 // Add your RPC definitions here.
 
+type RequestTaskArgs struct {
+    
+}
+
+type RequestTaskReply struct {
+    TaskType      string
+	MapTaskId     int
+	ReduceTaskId  int
+	NMap          int
+	NReduce       int
+	Filename      string
+	AttemptId     int
+}
+
+type ReportTaskArgs struct {
+    TaskType      string
+    MapTaskId     int
+    ReduceTaskId  int
+    Status        string
+}
+
+type ReportTaskReply struct {
+    Success bool
+}
