@@ -33,13 +33,14 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 
 	args := rpc.GetArgs{Key: key}
 	reply := rpc.GetReply{}
+	ok := false
 
-	ok := ck.clnt.Call(ck.server, "KVServer.Get", &args, &reply)
-	if ok {
-		return reply.Value, reply.Version, reply.Err
+	for !ok {
+	    ok = ck.clnt.Call(ck.server, "KVServer.Get", &args, &reply)
+		// time.Sleep(100 * time.Millisecond)
 	}
 
-	return "", 0, rpc.ErrNoKey
+	return reply.Value, reply.Version, reply.Err
 }
 
 // Put updates key with value only if the version in the
@@ -64,11 +65,29 @@ func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
 	
 	args := rpc.PutArgs{Key: key, Value: value, Version: version}
 	reply := rpc.PutReply{}
+	ok := false
+	has_tried := false
+	var ret rpc.Err
 
-	ok := ck.clnt.Call(ck.server, "KVServer.Put", &args, &reply)
-	if ok {
-		return reply.Err
+	for !ok {
+	    ok = ck.clnt.Call(ck.server, "KVServer.Put", &args, &reply)
+	    if ok {
+			if reply.Err == rpc.OK {
+				ret = rpc.OK
+			} else if reply.Err == rpc.ErrVersion {
+				if has_tried {
+					ret = rpc.ErrMaybe
+				} else {
+					ret = rpc.ErrVersion
+				}
+			} else if reply.Err == rpc.ErrNoKey {
+				ret = rpc.ErrNoKey
+			}
+		}
+	    has_tried = true
+	    // time.Sleep(100 * time.Millisecond)
 	}
 
-	return rpc.ErrNoKey
+	return ret
+	
 }
