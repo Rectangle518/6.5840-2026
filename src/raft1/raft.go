@@ -7,7 +7,6 @@ package raft
 // In addition,  Make() creates a new raft peer that implements the
 // raft interface.
 
-
 import (
 	//	"bytes"
 	"math/rand"
@@ -17,9 +16,21 @@ import (
 	//	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
+type raftRole uint8
+
+const (
+	follower raftRole = iota
+	candidate
+	leader
+)
+
+const (
+	noVote            = -1
+	heartbeatInterval = 120 * time.Millisecond
+)
 
 // A Go object implementing a single Raft peer.
 type Raft struct {
@@ -31,7 +42,16 @@ type Raft struct {
 	// Your data here (3A, 3B, 3C).
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
+	term		 int
+	role 	  	 raftRole
+	votedfor 	 int
+	electionDeadline  time.Time
+	lastHeartbeatSent time.Time
 
+	lastLogIndex int
+	lastLogTerm  int
+	commitIndex  int
+	lastApplied  int
 }
 
 // return currentTerm and whether this server
@@ -41,6 +61,10 @@ func (rf *Raft) GetState() (int, bool) {
 	var term int
 	var isleader bool
 	// Your code here (3A).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	term = rf.term
+	isleader = rf.role == leader
 	return term, isleader
 }
 
@@ -105,18 +129,86 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 // field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (3A, 3B).
+	Term         int
+	CandidateId  int
+	LastLogIndex int
+	LastLogTerm  int
 }
 
 // example RequestVote RPC reply structure.
 // field names must start with capital letters!
 type RequestVoteReply struct {
 	// Your data here (3A).
+	Term        int
+	VoteGranted bool
+}
+
+type AppendEntriesArgs struct {
+    Term         int
+}
+
+type AppendEntriesReply struct {
+    Term          int
+    Success       bool
 }
 
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (3A, 3B).
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	// 先更新任期，再判断给不给票
+	if args.Term > rf.term {
+		rf.term = args.Term
+		rf.role = follower
+		rf.votedfor = noVote
+	}
+
+	reply.Term = rf.term
+	reply.VoteGranted = false
+
+	if args.Term < rf.term {
+		return
+	}
+
+	if rf.votedfor != noVote && rf.votedfor != args.CandidateId {
+		return
+	}
+
+	if args.LastLogTerm < rf.lastLogTerm || (args.LastLogTerm == rf.lastLogTerm && args.LastLogIndex < rf.lastLogIndex) {
+		return
+	}
+
+	rf.resetElectionDeadlineLocked()
+	rf.votedfor = args.CandidateId
+	reply.VoteGranted = true
 }
+
+// RPC 的 AppendEntries 处理函数
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()	
+	
+	if args.Term < rf.term {
+		reply.Term = rf.term
+		reply.Success = false
+		return
+	}
+
+	if args.Term > rf.term {
+	    rf.votedfor = noVote
+	}
+
+	rf.resetElectionDeadlineLocked()
+	rf.role = follower
+	rf.term = args.Term
+
+	reply.Term = rf.term
+	reply.Success = true
+}
+
 
 // example code to send a RequestVote RPC to a server.
 // server is the index of the target server in rf.peers[].
@@ -150,6 +242,11 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 	return ok
 }
 
+func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
+    ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	return ok
+}
+
 
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
@@ -173,17 +270,110 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	return index, term, isLeader
 }
 
+
+// 这个函数：设置随机截止时间
+// electionDeadline 让 Follower 知道下一轮选举该开始了吗
+func (rf *Raft) resetElectionDeadlineLocked() {
+    timeout := time.Duration(450 + rand.Intn(400)) * time.Millisecond
+    rf.electionDeadline = time.Now().Add(timeout)
+}
+
+
 func (rf *Raft) ticker() {
 	for true {
 
 		// Your code here (3A)
 		// Check if a leader election should be started.
+		rf.mu.Lock()
+		if rf.role != leader && !time.Now().Before(rf.electionDeadline) {
+			rf.term++
+			rf.role = candidate
+			rf.votedfor = rf.me
+			rf.resetElectionDeadlineLocked()
 
+			args := RequestVoteArgs{
+				Term:         rf.term,
+				CandidateId:  rf.me,
+				LastLogIndex: rf.lastLogIndex,
+				LastLogTerm:  rf.lastLogTerm,
+			}
+			votes := 1 // 已经给自己投了一票
+			majority := len(rf.peers)/2 + 1
+			if votes == majority {
+				rf.role = leader // 单节点集群
+			}
+
+			rf.mu.Unlock()
+
+			// 给其他每个节点发送拉票的 RPC 请求，使用 goroutine 并发发送
+			for i := range rf.peers {
+				if i == rf.me {
+					continue
+				}
+				go func(peer int) {
+					reply := RequestVoteReply{}
+					if !rf.sendRequestVote(peer, &args, &reply) {
+						return
+					}
+
+					rf.mu.Lock()
+					defer rf.mu.Unlock()
+
+					if reply.Term > rf.term {
+					    rf.term = reply.Term
+					    rf.role = follower
+					    rf.votedfor = noVote
+						return
+					}
+
+					if rf.role != candidate || rf.term != args.Term || !reply.VoteGranted {
+						return
+					}
+
+					votes++
+					if votes == majority {
+					    rf.role = leader
+					}
+				}(i)
+			}
+		} else if rf.role == leader && time.Since(rf.lastHeartbeatSent) >= heartbeatInterval {
+		    args := AppendEntriesArgs{
+				Term: rf.term,
+			}
+			rf.lastHeartbeatSent = time.Now()
+
+			rf.mu.Unlock()
+
+			for i := range rf.peers {
+			    if i == rf.me {
+			        continue
+			    }
+			    go func(peer int) {
+			        reply := AppendEntriesReply{}
+			        if !rf.sendAppendEntries(peer, &args, &reply) {
+			            return
+			        }
+
+			        rf.mu.Lock()
+			        defer rf.mu.Unlock()
+
+			        if reply.Term > rf.term {
+			            rf.term = reply.Term
+			            rf.role = follower
+			            rf.votedfor = noVote
+					}
+				}(i)
+			}
+		} else {
+		    rf.mu.Unlock()
+		}
+		
 
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
-		ms := 50 + (rand.Int63() % 300)
-		time.Sleep(time.Duration(ms) * time.Millisecond)
+		// ms := 50 + (rand.Int63() % 300)
+		// time.Sleep(time.Duration(ms) * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -204,11 +394,21 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.me = me
 
 	// Your initialization code here (3A, 3B, 3C).
+	rf.term = 0
+	rf.role = follower
+	rf.votedfor = noVote
+
+	rf.lastLogIndex = -1
+	rf.lastLogTerm = -1
+	rf.commitIndex = -1
+	rf.lastApplied = -1
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
 
 	// start ticker goroutine to start elections
+	// 零值的截止时间会让节点刚启动就参与竞选，所以需要设置一个随机截止时间
+	rf.resetElectionDeadlineLocked()
 	go rf.ticker()
 
 
