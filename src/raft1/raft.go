@@ -56,11 +56,9 @@ type Raft struct {
 	nextIndex    []int
 	matchIndex   []int
 
-	log		     []LogEntry
-	lastLogIndex int
-	lastLogTerm  int
-	commitIndex  int
-	lastApplied  int
+	log         []LogEntry
+	commitIndex int
+	lastApplied int
 }
 
 // return currentTerm and whether this server
@@ -196,7 +194,9 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		return
 	}
 
-	if args.LastLogTerm < rf.lastLogTerm || (args.LastLogTerm == rf.lastLogTerm && args.LastLogIndex < rf.lastLogIndex) {
+	lastIndex := len(rf.log) - 1
+	lastTerm := rf.log[lastIndex].Term
+	if args.LastLogTerm < lastTerm || (args.LastLogTerm == lastTerm && args.LastLogIndex < lastIndex) {
 		return
 	}
 
@@ -239,18 +239,14 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	// 合并 Entries，从 PrevLogIndex + 1 开始，覆盖本地日志
 	for i, entry := range args.Entries {
 		index := args.PrevLogIndex + 1 + i
-		if index <= rf.lastLogIndex {
+		if index < len(rf.log) {
 			if rf.log[index].Term != entry.Term {
 				rf.log = rf.log[:index]
-				rf.lastLogIndex = index - 1
-				rf.lastLogTerm = rf.log[rf.lastLogIndex].Term
 			} else {
 				continue
 			}
 		}
 		rf.log = append(rf.log, entry)
-		rf.lastLogIndex++
-		rf.lastLogTerm = entry.Term
 	}
 
 	confirmed := args.PrevLogIndex + len(args.Entries)
@@ -327,9 +323,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	}
 
 	rf.log = append(rf.log, LogEntry{Term: rf.term, Command: command})
-	rf.lastLogIndex++
-	rf.lastLogTerm = rf.term
-	index = rf.lastLogIndex
+	index = len(rf.log) - 1
 	term = rf.term
 
 	if len(rf.peers) == 1 {
@@ -354,14 +348,14 @@ func (rf *Raft) becomeLeaderLocked() {
 	rf.nextIndex = make([]int, len(rf.peers))
 	rf.matchIndex = make([]int, len(rf.peers))
 	for i := range rf.peers {
-		rf.nextIndex[i] = rf.lastLogIndex + 1
+		rf.nextIndex[i] = len(rf.log)
 		rf.matchIndex[i] = 0
 	}
 }
 
 // 这个函数：当节点是 Leader 时，尝试推进 commitIndex
 func (rf *Raft) advanceCommitLocked() {
-	for N := rf.commitIndex + 1; N <= rf.lastLogIndex; N++ {
+	for N := rf.commitIndex + 1; N < len(rf.log); N++ {
 		if rf.log[N].Term != rf.term {
 			continue
 		}
@@ -407,133 +401,132 @@ func (rf *Raft) applier(applyCh chan raftapi.ApplyMsg) {
 }
 
 
-func (rf *Raft) ticker() {
-	for true {
+// 带 Locked 的方法表示调用该方法时，调用者必须持有 rf.mu 锁
+// 这个函数：开始新一轮选举
+func (rf *Raft) beginElectionLocked() (RequestVoteArgs, int) {
+	rf.term++
+	rf.role = candidate
+	rf.votedfor = rf.me
+	rf.resetElectionDeadlineLocked()
 
-		// Your code here (3A)
-		// Check if a leader election should be started.
-		rf.mu.Lock()
-		if rf.role != leader && !time.Now().Before(rf.electionDeadline) {
-			rf.term++
-			rf.role = candidate
-			rf.votedfor = rf.me
-			rf.resetElectionDeadlineLocked()
+	lastIndex := len(rf.log) - 1
+	args := RequestVoteArgs{
+		Term:         rf.term,
+		CandidateId:  rf.me,
+		LastLogIndex: lastIndex,
+		LastLogTerm:  rf.log[lastIndex].Term,
+	}
+	majority := len(rf.peers)/2 + 1
+	if majority == 1 {
+		rf.becomeLeaderLocked()
+	}
+	return args, majority
+}
 
-			args := RequestVoteArgs{
-				Term:         rf.term,
-				CandidateId:  rf.me,
-				LastLogIndex: rf.lastLogIndex,
-				LastLogTerm:  rf.lastLogTerm,
+func (rf *Raft) requestVotes(args RequestVoteArgs, majority int) {
+	votes := 1 // 已投给自己一票
+	for peer := range rf.peers {
+		if peer == rf.me {
+			continue
+		}
+		go func(peer int) {
+			reply := RequestVoteReply{}
+			if !rf.sendRequestVote(peer, &args, &reply) {
+				return
 			}
-			votes := 1 // 已经给自己投了一票
-			majority := len(rf.peers)/2 + 1
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			if reply.Term > rf.term {
+				rf.term = reply.Term
+				rf.role = follower
+				rf.votedfor = noVote
+				return
+			}
+
+			if rf.role != candidate || rf.term != args.Term || !reply.VoteGranted {
+				return
+			}
+
+			votes++
 			if votes == majority {
-				// rf.role = leader // 单节点集群
 				rf.becomeLeaderLocked()
 			}
+		}(peer)
+	}
+}
 
+func (rf *Raft) broadcastAppendEntries(sendingTerm int) {
+	for peer := range rf.peers {
+		if peer == rf.me {
+			continue
+		}
+
+		rf.mu.Lock()
+		if rf.role != leader || rf.term != sendingTerm {
 			rf.mu.Unlock()
+			break
+		}
 
-			// 给其他每个节点发送拉票的 RPC 请求，使用 goroutine 并发发送
-			for i := range rf.peers {
-				if i == rf.me {
-					continue
-				}
-				go func(peer int) {
-					reply := RequestVoteReply{}
-					if !rf.sendRequestVote(peer, &args, &reply) {
-						return
-					}
+		next := rf.nextIndex[peer]
+		args := AppendEntriesArgs{
+			Term:         sendingTerm,
+			LeaderId:     rf.me,
+			PrevLogIndex: next - 1,
+			PrevLogTerm:  rf.log[next-1].Term,
+			Entries:      append([]LogEntry(nil), rf.log[next:]...),
+			LeaderCommit: rf.commitIndex,
+		}
+		rf.mu.Unlock()
 
-					rf.mu.Lock()
-					defer rf.mu.Unlock()
-
-					if reply.Term > rf.term {
-					    rf.term = reply.Term
-					    rf.role = follower
-					    rf.votedfor = noVote
-						return
-					}
-
-					if rf.role != candidate || rf.term != args.Term || !reply.VoteGranted {
-						return
-					}
-
-					votes++
-					if votes == majority {
-					    rf.becomeLeaderLocked()
-					}
-				}(i)
+		go func(peer int) {
+			reply := AppendEntriesReply{}
+			if !rf.sendAppendEntries(peer, &args, &reply) {
+				return
 			}
-		} else if rf.role == leader && time.Since(rf.lastHeartbeatSent) >= heartbeatInterval {
-		    // args := AppendEntriesArgs{
-			// 	Term: rf.term,
-			// }
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			if reply.Term > rf.term {
+				rf.term = reply.Term
+				rf.role = follower
+				rf.votedfor = noVote
+			}
+
+			if rf.role != leader || rf.term != args.Term {
+				return
+			}
+
+			if reply.Success {
+				confirmed := args.PrevLogIndex + len(args.Entries)
+				rf.matchIndex[peer] = max(rf.matchIndex[peer], confirmed)
+				rf.advanceCommitLocked()
+				rf.nextIndex[peer] = max(rf.nextIndex[peer], rf.matchIndex[peer]+1)
+			} else if rf.nextIndex[peer] == args.PrevLogIndex+1 {
+				rf.nextIndex[peer] = max(rf.matchIndex[peer]+1, args.PrevLogIndex)
+			}
+		}(peer)
+	}
+}
+
+func (rf *Raft) ticker() {
+	for {
+		rf.mu.Lock()
+		switch {
+		case rf.role != leader && !time.Now().Before(rf.electionDeadline):
+			args, majority := rf.beginElectionLocked()
+			rf.mu.Unlock()
+			rf.requestVotes(args, majority)
+		case rf.role == leader && time.Since(rf.lastHeartbeatSent) >= heartbeatInterval:
 			rf.lastHeartbeatSent = time.Now()
 			sendingTerm := rf.term
-
 			rf.mu.Unlock()
-
-			for i := range rf.peers {
-			    if i == rf.me {
-			        continue
-			    }
-
-			    rf.mu.Lock()
-				if rf.role != leader || rf.term != sendingTerm {
-					rf.mu.Unlock()
-					break
-				}
-
-				next := rf.nextIndex[i]
-			    args := AppendEntriesArgs{
-			        Term:         sendingTerm,
-			        LeaderId:     rf.me,
-			        PrevLogIndex: next - 1,
-			        PrevLogTerm:  rf.log[next-1].Term,
-			        Entries:      append([]LogEntry(nil), rf.log[next:]...),
-			        LeaderCommit: rf.commitIndex,
-			    }
-			    rf.mu.Unlock()
-
-			    go func(peer int) {
-			        reply := AppendEntriesReply{}
-			        if !rf.sendAppendEntries(peer, &args, &reply) {
-			            return
-			        }
-
-			        rf.mu.Lock()
-			        defer rf.mu.Unlock()
-
-			        if reply.Term > rf.term {
-			            rf.term = reply.Term
-			            rf.role = follower
-			            rf.votedfor = noVote
-					}
-
-			        if rf.role != leader || rf.term != args.Term {
-			            return
-			        }
-
-			        if reply.Success {
-			            confirmed := args.PrevLogIndex + len(args.Entries)
-						rf.matchIndex[peer] = max(rf.matchIndex[peer], confirmed)
-						rf.advanceCommitLocked()
-						rf.nextIndex[peer] = max(rf.nextIndex[peer], rf.matchIndex[peer]+1)
-			        } else if rf.nextIndex[peer] == args.PrevLogIndex + 1 {
-						rf.nextIndex[peer] = max(rf.matchIndex[peer]+1, args.PrevLogIndex)
-					}
-				}(i)
-			}
-		} else {
-		    rf.mu.Unlock()
+			rf.broadcastAppendEntries(sendingTerm)
+		default:
+			rf.mu.Unlock()
 		}
-		
-
-		// pause for a random amount of time between 50 and 350
-		// milliseconds.
-		// ms := 50 + (rand.Int63() % 300)
-		// time.Sleep(time.Duration(ms) * time.Millisecond)
 		time.Sleep(10 * time.Millisecond)
 	}
 }
@@ -560,8 +553,6 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.votedfor = noVote
 
 	rf.log = []LogEntry{{Term: 0, Command: nil}} // 初始化日志，索引从 1 开始
-	rf.lastLogIndex = 0
-	rf.lastLogTerm = 0
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 
