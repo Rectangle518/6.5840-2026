@@ -74,3 +74,72 @@ make RUN="-run 3A" raft1
 RUN="-run 3A" ./run-lab3-tests.sh 50
 ```
 
+### 3B: 日志复制
+
+3B 部分主要实现的是日志复制。
+
+首先给 Raft 节点加上了一些新的字段。
+
+```go
+type LogEntry struct {
+	Term    int
+	Command interface{}
+}
+
+type Raft struct {
+	
+	// ... 之前 3A 部分已有的字段省略
+
+	nextIndex    []int
+	matchIndex   []int
+	log		     []LogEntry
+}
+
+```
+
+- `nextIndex[peer]` 表示 Leader 下一次打算从哪个索引开始发给这个 follower。
+- `matchIndex[peer]` 表示 Leader 已确认这个 follower 与自己匹配到的最高索引。
+
+然后我们需要实现 `Start()` 方法，这个方法是提供给上层应用的，比如提供给上层的 KV 服务。当上层调用这个方法时，我们在这个方法里当前节点是否认为自己是 Leader，若不是则直接返回，若是，则把上层传入的命令连同当前 term 打包成一个 `LogEntry` 放入自己的日志列表，随后返回 `(index, term, true)`。注意这个方法是并发调用的，所以需要加锁，确保每次调用能产生唯一递增的 index。
+
+> [!important]
+> 
+> 区分一条日志的三个状态：**追加**是命令写入 leader 的本地日志，**提交**是 Raft 确认这条日志可以交付，**应用**是节点把它交给上层执行。
+> 
+> Start() 返回成功时，完成的是第一步。
+
+接下来实现 Leader 发送日志与 follower 接收日志的逻辑。
+
+Follower 接收的时候，先检查任期，再检查 `args.PrevLogIndex` 对应的本地条目是否存在，任期是否匹配。匹配后逐条进行合并，相同索引、相同任期的条目跳过，遇到第一处冲突，就从那里截断本地日志并追加 Leader 发送过来的新条目。
+
+关于 Leader 的，我们需要先考虑，一个节点当选 leader 后，如何初始化自己的 `nextIndex` 和 `matchIndex`。每次当选，leader 会重新初始化复制进度。每个 follower 的 `nextIndex` 从 leader 日志末尾的下一格开始，`matchIndex` 从 0 开始。注意，我们在每个节点的日志索引为 0 的地方放一个空的 `LogEntry`，这样可以方便处理第一条真实日志的 `PrevLogIndex` 和 `PrevLogTerm`。
+
+> [!tip]
+> 
+> 还有一种可能，把 `nextIndex` 和 `matchIndex` 合并为一个，始终让 nextIndex = matchIndex + 1，初始化 `matchIndex` 都为 0，每次新的 Leader 当选后，都会从第一条日志开始发。这样写，在正确性上是可行的，实现起来也简单，但是牺牲了日志复制的效率，每次新 Leader 都从第一条日志开始发，产生大量不必要的日志传输。
+> 
+> 这个方案本质上是放弃了乐观试探，改为从已确认的匹配位置开始复制。
+
+Leader 发送的时候，用 `nextIndex - 1` 填 `PrevLogIndex`，带上该条目的 `PrevLogTerm`，再带上从 `nextIndex` 开始的日志。日志已追上的 follower 会收到空的心跳。注意，构造请求时在锁内复制 Entries，释放锁后再发 RPC。
+
+Leader 处理回复，成功时用 `PrevLogIndex + len(Entries)` 更新 `matchIndex`，并推进 `nextIndex`。需要注意，由于网络传输的问题，先发出的请求可能后到，Leader 也可能向一个 follower 发送了多次请求，所以需要防止一些旧请求的干扰。这里的处理方式是，如果收到的回复是成功，那么用 `max` 更新这个两个数组，确保不会回退；如果收到的是失败，只有在回复仍对应当前发送起点的情况下，即 `rf.nextIndex[peer] == args.PrevLogIndex + 1`，将 `nextIndex` 回退一格。
+
+> [!todo]
+> 
+> 这里尚未实现快速日志回退。
+
+接下来是 Leader 推进提交。`advanceCommitLocked()` 会找出满足条件的最大索引 N。N 必须超过当前 `commitIndex`，条目必须属于 leader 的当前任期，并且超过半数的节点的复制进度已经到了 N。Leader 自己计一票，其他节点通过 matchIndex 计数。满足以上条件，就可以提交，提交 N 时，它之前的日志也随前缀一起提交。注意，单节点集群在 `Start()` 追加后直接检查提交条件。
+
+Leader 在后续的 `AppendEntries` 中用 `LeaderCommit` 通知 follower，这个上限可以防止 follower 把尚未对齐的旧后缀日志交付出去。
+
+最后是每个节点按索引把已提交的命令交给上层。`Make()` 给每个节点启动一个 `applier()`。当 `lastApplied < commitIndex`，它就在锁内取出 lastApplied + 1 对应的命令，解锁后通过 applyCh 发送 ApplyMsg，发送完成再更新 lastApplied。
+
+还要注意一点，选举也要考虑日志，这一点在 3A 中已经实现。
+
+```bash
+# 单次测试
+make RUN="-run 3B" raft1
+
+# 多轮测试（例如运行 50 轮）
+RUN="-run 3B" ./run-lab3-tests.sh 50
+```
