@@ -32,6 +32,11 @@ const (
 	heartbeatInterval = 120 * time.Millisecond
 )
 
+type LogEntry struct {
+	Term    int
+	Command interface{}
+}
+
 // A Go object implementing a single Raft peer.
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
@@ -48,6 +53,10 @@ type Raft struct {
 	electionDeadline  time.Time
 	lastHeartbeatSent time.Time
 
+	nextIndex    []int
+	matchIndex   []int
+
+	log		     []LogEntry
 	lastLogIndex int
 	lastLogTerm  int
 	commitIndex  int
@@ -145,11 +154,21 @@ type RequestVoteReply struct {
 
 type AppendEntriesArgs struct {
     Term         int
+	LeaderId     int
+    PrevLogIndex int
+    PrevLogTerm  int
+    Entries      []LogEntry
+    LeaderCommit int
 }
 
 type AppendEntriesReply struct {
     Term          int
     Success       bool
+
+	// 用于快速日志回退
+	XTerm   int   // Follower 冲突位置上的日志任期
+    XIndex  int   // Follower 中该冲突任期第一次出现的位置
+    XLen    int   // Follower 日志末尾之后的下一个索引
 }
 
 // example RequestVote RPC handler.
@@ -191,19 +210,52 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.mu.Lock()
 	defer rf.mu.Unlock()	
 	
+	// 3A. 如果 leader 的任期小于当前节点的任期，拒绝请求并携带自己的任期号返回
 	if args.Term < rf.term {
 		reply.Term = rf.term
 		reply.Success = false
 		return
 	}
 
+	// 3A. 如果 leader 的任期大于当前节点的任期，清空投票记录
 	if args.Term > rf.term {
 	    rf.votedfor = noVote
 	}
 
+	// 3A. 重置选举超时时间，确保自己的角色是 follower，确保任期号等于 leader 的任期号
 	rf.resetElectionDeadlineLocked()
 	rf.role = follower
 	rf.term = args.Term
+
+	// 3B. 检验前一条日志是否匹配
+	prev := args.PrevLogIndex
+	if prev < 0 || prev >= len(rf.log) || rf.log[prev].Term != args.PrevLogTerm {
+		reply.Term = rf.term
+		reply.Success = false
+		return
+	}
+
+	// 3B. 前一条日志匹配，开始合并日志
+	// 合并 Entries，从 PrevLogIndex + 1 开始，覆盖本地日志
+	for i, entry := range args.Entries {
+		index := args.PrevLogIndex + 1 + i
+		if index <= rf.lastLogIndex {
+			if rf.log[index].Term != entry.Term {
+				rf.log = rf.log[:index]
+				rf.lastLogIndex = index - 1
+				rf.lastLogTerm = rf.log[rf.lastLogIndex].Term
+			} else {
+				continue
+			}
+		}
+		rf.log = append(rf.log, entry)
+		rf.lastLogIndex++
+		rf.lastLogTerm = entry.Term
+	}
+
+	confirmed := args.PrevLogIndex + len(args.Entries)
+	commitCandidate := min(args.LeaderCommit, confirmed)
+	rf.commitIndex = max(rf.commitIndex, commitCandidate)
 
 	reply.Term = rf.term
 	reply.Success = true
@@ -265,7 +317,24 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	isLeader := true
 
 	// Your code here (3B).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
+	if rf.role != leader {
+		isLeader = false
+		term = rf.term
+		return index, term, isLeader
+	}
+
+	rf.log = append(rf.log, LogEntry{Term: rf.term, Command: command})
+	rf.lastLogIndex++
+	rf.lastLogTerm = rf.term
+	index = rf.lastLogIndex
+	term = rf.term
+
+	if len(rf.peers) == 1 {
+		rf.advanceCommitLocked()
+	}
 
 	return index, term, isLeader
 }
@@ -276,6 +345,65 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 func (rf *Raft) resetElectionDeadlineLocked() {
     timeout := time.Duration(450 + rand.Intn(400)) * time.Millisecond
     rf.electionDeadline = time.Now().Add(timeout)
+}
+
+
+// 这个函数：当节点成为 Leader 时，初始化 nextIndex 和 matchIndex
+func (rf *Raft) becomeLeaderLocked() {
+	rf.role = leader
+	rf.nextIndex = make([]int, len(rf.peers))
+	rf.matchIndex = make([]int, len(rf.peers))
+	for i := range rf.peers {
+		rf.nextIndex[i] = rf.lastLogIndex + 1
+		rf.matchIndex[i] = 0
+	}
+}
+
+// 这个函数：当节点是 Leader 时，尝试推进 commitIndex
+func (rf *Raft) advanceCommitLocked() {
+	for N := rf.commitIndex + 1; N <= rf.lastLogIndex; N++ {
+		if rf.log[N].Term != rf.term {
+			continue
+		}
+		count := 1 // 包括自己在内
+		for i := range rf.peers {
+			if i == rf.me {
+				continue
+			}
+			if rf.matchIndex[i] >= N {
+				count++
+			}
+		}
+		if count > len(rf.peers)/2 {
+			rf.commitIndex = N
+		}
+	}
+}
+
+
+func (rf *Raft) applier(applyCh chan raftapi.ApplyMsg) {
+	for true {
+		rf.mu.Lock()
+		if rf.lastApplied >= rf.commitIndex {
+			rf.mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+
+		index := rf.lastApplied + 1
+		command := rf.log[index].Command
+		rf.mu.Unlock()
+
+		applyCh <- raftapi.ApplyMsg{
+		    CommandValid: true,
+		    Command:      command,
+		    CommandIndex: index,
+		}
+
+		rf.mu.Lock()
+		rf.lastApplied = index
+		rf.mu.Unlock()
+	}
 }
 
 
@@ -300,7 +428,8 @@ func (rf *Raft) ticker() {
 			votes := 1 // 已经给自己投了一票
 			majority := len(rf.peers)/2 + 1
 			if votes == majority {
-				rf.role = leader // 单节点集群
+				// rf.role = leader // 单节点集群
+				rf.becomeLeaderLocked()
 			}
 
 			rf.mu.Unlock()
@@ -332,15 +461,16 @@ func (rf *Raft) ticker() {
 
 					votes++
 					if votes == majority {
-					    rf.role = leader
+					    rf.becomeLeaderLocked()
 					}
 				}(i)
 			}
 		} else if rf.role == leader && time.Since(rf.lastHeartbeatSent) >= heartbeatInterval {
-		    args := AppendEntriesArgs{
-				Term: rf.term,
-			}
+		    // args := AppendEntriesArgs{
+			// 	Term: rf.term,
+			// }
 			rf.lastHeartbeatSent = time.Now()
+			sendingTerm := rf.term
 
 			rf.mu.Unlock()
 
@@ -348,6 +478,24 @@ func (rf *Raft) ticker() {
 			    if i == rf.me {
 			        continue
 			    }
+
+			    rf.mu.Lock()
+				if rf.role != leader || rf.term != sendingTerm {
+					rf.mu.Unlock()
+					break
+				}
+
+				next := rf.nextIndex[i]
+			    args := AppendEntriesArgs{
+			        Term:         sendingTerm,
+			        LeaderId:     rf.me,
+			        PrevLogIndex: next - 1,
+			        PrevLogTerm:  rf.log[next-1].Term,
+			        Entries:      append([]LogEntry(nil), rf.log[next:]...),
+			        LeaderCommit: rf.commitIndex,
+			    }
+			    rf.mu.Unlock()
+
 			    go func(peer int) {
 			        reply := AppendEntriesReply{}
 			        if !rf.sendAppendEntries(peer, &args, &reply) {
@@ -362,6 +510,19 @@ func (rf *Raft) ticker() {
 			            rf.role = follower
 			            rf.votedfor = noVote
 					}
+
+			        if rf.role != leader || rf.term != args.Term {
+			            return
+			        }
+
+			        if reply.Success {
+			            confirmed := args.PrevLogIndex + len(args.Entries)
+						rf.matchIndex[peer] = max(rf.matchIndex[peer], confirmed)
+						rf.advanceCommitLocked()
+						rf.nextIndex[peer] = max(rf.nextIndex[peer], rf.matchIndex[peer]+1)
+			        } else if rf.nextIndex[peer] == args.PrevLogIndex + 1 {
+						rf.nextIndex[peer] = max(rf.matchIndex[peer]+1, args.PrevLogIndex)
+					}
 				}(i)
 			}
 		} else {
@@ -373,7 +534,7 @@ func (rf *Raft) ticker() {
 		// milliseconds.
 		// ms := 50 + (rand.Int63() % 300)
 		// time.Sleep(time.Duration(ms) * time.Millisecond)
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -398,10 +559,11 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.role = follower
 	rf.votedfor = noVote
 
-	rf.lastLogIndex = -1
-	rf.lastLogTerm = -1
-	rf.commitIndex = -1
-	rf.lastApplied = -1
+	rf.log = []LogEntry{{Term: 0, Command: nil}} // 初始化日志，索引从 1 开始
+	rf.lastLogIndex = 0
+	rf.lastLogTerm = 0
+	rf.commitIndex = 0
+	rf.lastApplied = 0
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
@@ -410,7 +572,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	// 零值的截止时间会让节点刚启动就参与竞选，所以需要设置一个随机截止时间
 	rf.resetElectionDeadlineLocked()
 	go rf.ticker()
-
+	go rf.applier(applyCh)
 
 	return rf
 }
