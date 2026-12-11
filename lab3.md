@@ -87,9 +87,7 @@ type LogEntry struct {
 }
 
 type Raft struct {
-	
 	// ... 之前 3A 部分已有的字段省略
-
 	nextIndex    []int
 	matchIndex   []int
 	log		     []LogEntry
@@ -100,7 +98,7 @@ type Raft struct {
 - `nextIndex[peer]` 表示 Leader 下一次打算从哪个索引开始发给这个 follower。
 - `matchIndex[peer]` 表示 Leader 已确认这个 follower 与自己匹配到的最高索引。
 
-然后我们需要实现 `Start()` 方法，这个方法是提供给上层应用的，比如提供给上层的 KV 服务。当上层调用这个方法时，我们在这个方法里当前节点是否认为自己是 Leader，若不是则直接返回，若是，则把上层传入的命令连同当前 term 打包成一个 `LogEntry` 放入自己的日志列表，随后返回 `(index, term, true)`。注意这个方法是并发调用的，所以需要加锁，确保每次调用能产生唯一递增的 index。
+然后我们需要实现 `Start()` 方法，这个方法是提供给上层应用的，比如提供给上层的 KV 服务。当上层调用这个方法时，我们在这个方法里判断当前节点是否认为自己是 Leader，若不是则直接返回，若是，则把上层传入的命令连同当前 term 打包成一个 `LogEntry` 放入自己的日志列表，随后返回 `(index, term, true)`。注意这个方法是并发调用的，所以需要加锁，确保每次调用能产生唯一递增的 index。
 
 > [!important]
 > 
@@ -124,7 +122,7 @@ Leader 发送的时候，用 `nextIndex - 1` 填 `PrevLogIndex`，带上该条�
 
 Leader 处理回复，成功时用 `PrevLogIndex + len(Entries)` 更新 `matchIndex`，并推进 `nextIndex`。需要注意，由于网络传输的问题，先发出的请求可能后到，Leader 也可能向一个 follower 发送了多次请求，所以需要防止一些旧请求的干扰。这里的处理方式是，如果收到的回复是成功，那么用 `max` 更新这个两个数组，确保不会回退；如果收到的是失败，只有在回复仍对应当前发送起点的情况下，即 `rf.nextIndex[peer] == args.PrevLogIndex + 1`，将 `nextIndex` 回退一格。
 
-> [!todo]
+> [!note]
 > 
 > 这里尚未实现快速日志回退。
 
@@ -132,9 +130,11 @@ Leader 处理回复，成功时用 `PrevLogIndex + len(Entries)` 更新 `matchIn
 
 Leader 在后续的 `AppendEntries` 中用 `LeaderCommit` 通知 follower，这个上限可以防止 follower 把尚未对齐的旧后缀日志交付出去。
 
-最后是每个节点按索引把已提交的命令交给上层。`Make()` 给每个节点启动一个 `applier()`。当 `lastApplied < commitIndex`，它就在锁内取出 lastApplied + 1 对应的命令，解锁后通过 applyCh 发送 ApplyMsg，发送完成再更新 lastApplied。
+最后是每个节点按索引把已提交的命令交给上层。`Make()` 给每个节点启动一个 `applier()`。当 `lastApplied < commitIndex`，它就在锁内取出 lastApplied + 1 对应的命令，解锁后通过 applyCh 发送 ApplyMsg，等到发送完成之后，再加锁更新 lastApplied 即可。
 
 还要注意一点，选举也要考虑日志，这一点在 3A 中已经实现。
+
+下面是测试命令。
 
 ```bash
 # 单次测试
@@ -142,4 +142,26 @@ make RUN="-run 3B" raft1
 
 # 多轮测试（例如运行 50 轮）
 RUN="-run 3B" ./run-lab3-tests.sh 50
+```
+
+总结一下目前用到的函数。
+
+| 类别 | 函数 |
+|---|---|
+| 上层调用的入口 | `Make()`、`GetState()`、`Start()` |
+| 常驻 goroutine | `ticker()`、`applier()` |
+| RPC handler | `RequestVote()`、`AppendEntries()` |
+| 发起一轮 RPC 的方法 | `requestVotes()`、`broadcastAppendEntries()` |
+| 短期 RPC goroutine | 上述两个方法里的 `go func(peer int) { ... }` |
+| RPC 调用封装 | `sendRequestVote()`、`sendAppendEntries()` |
+| 内部方法（调用者需持锁） | `resetElectionDeadlineLocked()`、`beginElectionLocked()`、`becomeLeaderLocked()`、`advanceCommitLocked()` |
+
+一个调用层次示例。
+
+```
+leader 的 ticker()                        常驻 goroutine
+  └─ broadcastAppendEntries()             直接调用，遍历 followers
+       └─ go func(peer int)               为每个 follower 启动一个短期 go 协程
+            └─ sendAppendEntries()        发送 RPC 并等待回复
+                ──网络──▶ follower 的 AppendEntries()  RPC handler
 ```
